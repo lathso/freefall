@@ -32,7 +32,8 @@ command -v sudo >/dev/null 2>&1 || fail "sudo not found."
 
 step "System packages (sudo)"
 sudo apt-get update -qq
-sudo apt-get install -y curl ca-certificates alsa-utils python3
+# espeak-ng: small offline voice for spoken replies.
+sudo apt-get install -y curl ca-certificates alsa-utils python3 espeak-ng
 # PipeWire's library is needed by the client. Ubuntu 24.04 renamed the package (t64).
 sudo apt-get install -y libpipewire-0.3-0t64 2>/dev/null \
   || sudo apt-get install -y libpipewire-0.3-0 \
@@ -73,8 +74,9 @@ fi
 
 step "Done"
 echo "    1. nano $CONF/env        add GEMINI_API_KEY (planner) and GROQ_API_KEY or OPENAI_API_KEY (voice)"
-echo "    2. freefall-lite --mode guide --text \"how do I open the settings?\""
-echo "    3. freefall-voice        push-to-talk: Enter to start, Enter to stop"
+echo "    2. freefall-lite --mode guide --text \"hello\"      first run: read where your screen goes, press Enter to accept"
+echo "    3. freefall-voice                  push-to-talk: Enter to start, Enter to stop"
+echo "    4. freefall-voice --hands-free     always listening: say \"Freefall, how do I open settings?\""
 case ":$PATH:" in
   *":$BIN:"*) ;;
   *) echo "    note: $BIN is not on your PATH yet. Run: export PATH=\"$BIN:\\$PATH\" (or log out and in)" ;;
