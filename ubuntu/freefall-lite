@@ -1,0 +1,46 @@
+#!/bin/sh
+# Starts Freefall (brain + Linux client) with settings that suit an old laptop:
+# a cloud model plans, the offline heuristic decides, nothing heavy runs here.
+#
+#   freefall-lite --mode guide --text "how do I change the wallpaper?"
+#   freefall-lite --mode background --private gedit --text "type hello"
+#   freefall-lite brain | client ...      passed straight to the AppImage
+#
+# Keys come from ~/.config/freefall/env (KEY=value lines, mode 600).
+set -eu
+
+PREFIX="${FREEFALL_PREFIX:-$HOME/.local/share/freefall}"
+APPRUN="$PREFIX/app/squashfs-root/AppRun"
+ENV_FILE="${FREEFALL_ENV_FILE:-$HOME/.config/freefall/env}"
+
+[ -x "$APPRUN" ] || { echo "Freefall is not installed. Run: sh ubuntu/install.sh" >&2; exit 1; }
+
+if [ -f "$ENV_FILE" ]; then
+  case "$(stat -c %a "$ENV_FILE")" in
+    *00) ;;
+    *) echo "error: $ENV_FILE holds keys and must be private. Run: chmod 600 $ENV_FILE" >&2; exit 1 ;;
+  esac
+  # Only non-empty KEY=value lines; a variable already in the environment wins.
+  while IFS='=' read -r key value; do
+    case "$key" in ''|'#'*|*[!A-Za-z0-9_]*) continue ;; esac
+    [ -n "$value" ] || continue
+    if printenv "$key" >/dev/null; then continue; fi
+    export "$key=$value"
+  done < "$ENV_FILE"
+fi
+
+: "${FREEFALL_PROVIDER:=gemini:gemini-3.1-flash-lite}"
+: "${FREEFALL_DECIDER:=local}"
+export FREEFALL_PROVIDER FREEFALL_DECIDER
+
+case "${1:-}" in
+  brain|client) exec "$APPRUN" "$@" ;;
+esac
+
+# Optional: shrink screenshots for a slow connection (320 to 7680). Screenshots
+# shrink by whole factors, so on a 1366 px screen only a cap of 1366 or more
+# keeps full size; leave unset unless uploads are slow.
+if [ -n "${FREEFALL_MAX_WIDTH:-}" ]; then
+  set -- --max-width "$FREEFALL_MAX_WIDTH" "$@"
+fi
+exec "$APPRUN" "$@"

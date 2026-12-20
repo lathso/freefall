@@ -1,0 +1,179 @@
+#!/usr/bin/env python3
+"""Push-to-talk for Freefall on Ubuntu: record, transcribe, hand the text to freefall-lite.
+
+The official Linux client takes typed text only. This adds a microphone on top
+without touching its safety checks: you see the transcript and confirm it
+before anything runs, and freefall-lite still asks for consent before the
+first screenshot is sent.
+
+Needs only Ubuntu's own Python 3 and `arecord` (alsa-utils). Speech-to-text
+runs in the cloud (Groq or OpenAI), so an old laptop does no heavy work.
+
+    freefall-voice                          guide mode: explains and points, never acts
+    freefall-voice --mode dry-run           shows what it would do, does nothing
+    freefall-voice --mode background --private gedit
+                                            acts inside one app you name
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import urllib.error
+import urllib.request
+import uuid
+from pathlib import Path
+
+ENV_FILE = Path(os.environ.get("FREEFALL_ENV_FILE", Path.home() / ".config" / "freefall" / "env"))
+MIN_WAV_BYTES = 4000  # about an eighth of a second of 16 kHz mono
+
+# name -> (endpoint, model, key variable)
+STT_PROVIDERS = {
+    "groq": ("https://api.groq.com/openai/v1/audio/transcriptions", "whisper-large-v3-turbo", "GROQ_API_KEY"),
+    "openai": ("https://api.openai.com/v1/audio/transcriptions", "gpt-4o-mini-transcribe", "OPENAI_API_KEY"),
+}
+
+
+def load_env(path: Path) -> None:
+    """Read KEY=value lines into os.environ without overriding what is already set."""
+    try:
+        lines = path.read_text().splitlines()
+    except OSError:
+        return
+    for line in lines:
+        key, sep, value = line.partition("=")
+        key, value = key.strip(), value.strip()
+        if sep and key.isidentifier() and value:
+            os.environ.setdefault(key, value)
+
+
+def find_launcher() -> str:
+    sibling = Path(__file__).resolve().parent / "freefall-lite"
+    if sibling.exists():
+        return str(sibling)
+    found = shutil.which("freefall-lite")
+    if found:
+        return found
+    sys.exit("freefall-lite not found. Run: sh ubuntu/install.sh")
+
+
+def pick_stt() -> tuple[str, str, str]:
+    wanted = os.environ.get("FREEFALL_STT_PROVIDER")
+    for name in [wanted] if wanted else list(STT_PROVIDERS):
+        if name not in STT_PROVIDERS:
+            sys.exit(f"unknown FREEFALL_STT_PROVIDER {name!r} (use groq or openai)")
+        url, model, variable = STT_PROVIDERS[name]
+        if os.environ.get(variable):
+            return url, model, os.environ[variable]
+    sys.exit(f"no speech-to-text key: set GROQ_API_KEY or OPENAI_API_KEY in {ENV_FILE}")
+
+
+def encode_multipart(fields: dict[str, str], filename: str, data: bytes) -> tuple[bytes, str]:
+    boundary = uuid.uuid4().hex
+    parts = [
+        f'--{boundary}\r\nContent-Disposition: form-data; name="{name}"\r\n\r\n{value}\r\n'.encode()
+        for name, value in fields.items()
+    ]
+    parts.append(
+        (
+            f'--{boundary}\r\nContent-Disposition: form-data; name="file"; filename="{filename}"\r\n'
+            "Content-Type: audio/wav\r\n\r\n"
+        ).encode()
+        + data
+        + b"\r\n"
+    )
+    parts.append(f"--{boundary}--\r\n".encode())
+    return b"".join(parts), f"multipart/form-data; boundary={boundary}"
+
+
+def record(wav: Path) -> None:
+    if not shutil.which("arecord"):
+        sys.exit("arecord not found. Run: sudo apt install alsa-utils")
+    proc = subprocess.Popen(["arecord", "-q", "-f", "S16_LE", "-r", "16000", "-c", "1", "-t", "wav", str(wav)])
+    try:
+        input("  recording... press Enter to stop ")
+    finally:
+        proc.send_signal(signal.SIGINT)  # arecord finishes the WAV header on SIGINT
+        proc.wait()
+
+
+def transcribe(wav: Path, language: str | None) -> str:
+    url, model, key = pick_stt()
+    fields = {"model": model}
+    if language:
+        fields["language"] = language
+    body, content_type = encode_multipart(fields, wav.name, wav.read_bytes())
+    request = urllib.request.Request(
+        url,
+        data=body,
+        headers={"Authorization": f"Bearer {key}", "Content-Type": content_type, "User-Agent": "freefall-voice/1.0"},
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=60) as response:
+            return str(json.load(response).get("text", "")).strip()
+    except urllib.error.HTTPError as error:
+        detail = error.read().decode("utf-8", "replace")[:200]
+        print(f"speech-to-text failed: HTTP {error.code} {detail}", file=sys.stderr)
+    except (urllib.error.URLError, TimeoutError, ValueError) as error:
+        print(f"speech-to-text failed: {error}", file=sys.stderr)
+    return ""
+
+
+def listen_once(language: str | None) -> str:
+    with tempfile.TemporaryDirectory() as tmp:
+        wav = Path(tmp) / "speech.wav"
+        record(wav)
+        if not wav.exists() or wav.stat().st_size < MIN_WAV_BYTES:
+            print("  nothing recorded")
+            return ""
+        return transcribe(wav, language)
+
+
+def run_freefall(launcher: str, text: str, mode: str, private: str | None) -> int:
+    command = [launcher, "--mode", mode]
+    if private:
+        command += ["--private", private]
+    command.append(f"--text={text}")
+    return subprocess.call(command)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Push-to-talk for Freefall.")
+    parser.add_argument("--mode", choices=["guide", "dry-run", "background"], default="guide")
+    parser.add_argument("--private", metavar="APP", help="bind one app (required for background mode)")
+    parser.add_argument("--language", default=os.environ.get("FREEFALL_STT_LANGUAGE"), help="ISO 639-1 code, e.g. en, te, hi")
+    parser.add_argument("--once", action="store_true", help="handle one request, then exit")
+    args = parser.parse_args()
+    if args.mode == "background" and not args.private:
+        parser.error("background mode needs --private APP")
+
+    load_env(ENV_FILE)
+    launcher = find_launcher()
+    print(f"Freefall voice ({args.mode} mode). Enter = talk, q = quit.")
+
+    while True:
+        try:
+            if input("> ").strip().lower() in {"q", "quit", "exit"}:
+                return 0
+            text = listen_once(args.language)
+            if not text:
+                continue
+            answer = input(f'  heard: "{text}"\n  Enter = run, type a fix, n = skip > ').strip()
+        except (EOFError, KeyboardInterrupt):
+            print()
+            return 0
+        if answer.lower() == "n":
+            continue
+        run_freefall(launcher, answer or text, args.mode, args.private)
+        if args.once:
+            return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
