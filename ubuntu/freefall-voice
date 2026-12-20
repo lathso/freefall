@@ -1,25 +1,32 @@
 #!/usr/bin/env python3
-"""Push-to-talk for Freefall on Ubuntu: record, transcribe, hand the text to freefall-lite.
+'''Voice for Freefall on Ubuntu: push-to-talk, or hands-free with a wake word.
 
-The official Linux client takes typed text only. This adds a microphone on top
-without touching its safety checks: you see the transcript and confirm it
-before anything runs, and freefall-lite still asks for consent before the
-first screenshot is sent.
-
-Needs only Ubuntu's own Python 3 and `arecord` (alsa-utils). Speech-to-text
-runs in the cloud (Groq or OpenAI), so an old laptop does no heavy work.
-
-    freefall-voice                          guide mode: explains and points, never acts
-    freefall-voice --mode dry-run           shows what it would do, does nothing
+    freefall-voice                        push-to-talk: Enter = talk, Enter = stop
+    freefall-voice --hands-free           always listening; say "Freefall, <request>"
     freefall-voice --mode background --private gedit
-                                            acts inside one app you name
-"""
+                                          acts inside one app you name
+
+The official Linux client takes typed text only. This adds a microphone and
+spoken replies on top of it, without touching its safety checks: freefall-lite
+still asks for consent before the first screenshot is sent, and a headless
+client denies every confirmation (sends, deletes, payments).
+
+Hands-free: a small local detector finds the end of each phrase; only those
+phrases are sent to cloud speech-to-text (Groq or OpenAI). A phrase without the
+wake word is discarded right after transcription. Say only the wake word and
+Freefall answers "Yes?" and waits for the request.
+
+Needs Ubuntu's own Python 3, `arecord` (alsa-utils) and, for spoken replies,
+`espeak-ng`. No Python packages.
+'''
 
 from __future__ import annotations
 
 import argparse
+import collections
 import json
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -28,50 +35,67 @@ import tempfile
 import urllib.error
 import urllib.request
 import uuid
+import wave
+from array import array
 from pathlib import Path
 
-ENV_FILE = Path(os.environ.get("FREEFALL_ENV_FILE", Path.home() / ".config" / "freefall" / "env"))
+ENV_FILE = Path(os.environ.get('FREEFALL_ENV_FILE', Path.home() / '.config' / 'freefall' / 'env'))
+CONSENT_FILE = Path.home() / '.freefall' / 'client-consent.json'
+
+RATE = 16000
+FRAME_SECONDS = 0.03
+FRAME_BYTES = int(RATE * FRAME_SECONDS) * 2  # 16-bit mono
+START_FRAMES = 3  # 90 ms of speech opens a phrase
+END_FRAMES = 27  # 0.8 s of silence closes it
+MIN_SPEECH_FRAMES = 12  # shorter bursts (clicks, coughs) are dropped
+PRE_ROLL_FRAMES = 10  # keep 0.3 s before the phrase starts
+MAX_PHRASE_SECONDS = 15
+MIN_THRESHOLD = 300  # loudness floor, on a 0..32768 scale
 MIN_WAV_BYTES = 4000  # about an eighth of a second of 16 kHz mono
 
 # name -> (endpoint, model, key variable)
 STT_PROVIDERS = {
-    "groq": ("https://api.groq.com/openai/v1/audio/transcriptions", "whisper-large-v3-turbo", "GROQ_API_KEY"),
-    "openai": ("https://api.openai.com/v1/audio/transcriptions", "gpt-4o-mini-transcribe", "OPENAI_API_KEY"),
+    'groq': ('https://api.groq.com/openai/v1/audio/transcriptions', 'whisper-large-v3-turbo', 'GROQ_API_KEY'),
+    'openai': ('https://api.openai.com/v1/audio/transcriptions', 'gpt-4o-mini-transcribe', 'OPENAI_API_KEY'),
 }
 
 
+# ---------------------------------------------------------------- setup
+
 def load_env(path: Path) -> None:
-    """Read KEY=value lines into os.environ without overriding what is already set."""
+    '''Read KEY=value lines into os.environ without overriding what is already set.'''
     try:
         lines = path.read_text().splitlines()
     except OSError:
         return
     for line in lines:
-        key, sep, value = line.partition("=")
+        key, sep, value = line.partition('=')
         key, value = key.strip(), value.strip()
         if sep and key.isidentifier() and value:
             os.environ.setdefault(key, value)
 
 
 def find_launcher() -> str:
-    sibling = Path(__file__).resolve().parent / "freefall-lite"
+    sibling = Path(__file__).resolve().parent / 'freefall-lite'
     if sibling.exists():
         return str(sibling)
-    found = shutil.which("freefall-lite")
+    found = shutil.which('freefall-lite')
     if found:
         return found
-    sys.exit("freefall-lite not found. Run: sh ubuntu/install.sh")
+    sys.exit('freefall-lite not found. Run: sh ubuntu/install.sh')
 
+
+# ---------------------------------------------------------------- speech to text
 
 def pick_stt() -> tuple[str, str, str]:
-    wanted = os.environ.get("FREEFALL_STT_PROVIDER")
+    wanted = os.environ.get('FREEFALL_STT_PROVIDER')
     for name in [wanted] if wanted else list(STT_PROVIDERS):
         if name not in STT_PROVIDERS:
-            sys.exit(f"unknown FREEFALL_STT_PROVIDER {name!r} (use groq or openai)")
+            sys.exit(f'unknown FREEFALL_STT_PROVIDER {name!r} (use groq or openai)')
         url, model, variable = STT_PROVIDERS[name]
         if os.environ.get(variable):
             return url, model, os.environ[variable]
-    sys.exit(f"no speech-to-text key: set GROQ_API_KEY or OPENAI_API_KEY in {ENV_FILE}")
+    sys.exit(f'no speech-to-text key: set GROQ_API_KEY or OPENAI_API_KEY in {ENV_FILE}')
 
 
 def encode_multipart(fields: dict[str, str], filename: str, data: bytes) -> tuple[bytes, str]:
@@ -83,83 +107,264 @@ def encode_multipart(fields: dict[str, str], filename: str, data: bytes) -> tupl
     parts.append(
         (
             f'--{boundary}\r\nContent-Disposition: form-data; name="file"; filename="{filename}"\r\n'
-            "Content-Type: audio/wav\r\n\r\n"
+            'Content-Type: audio/wav\r\n\r\n'
         ).encode()
         + data
-        + b"\r\n"
+        + b'\r\n'
     )
-    parts.append(f"--{boundary}--\r\n".encode())
-    return b"".join(parts), f"multipart/form-data; boundary={boundary}"
+    parts.append(f'--{boundary}--\r\n'.encode())
+    return b''.join(parts), f'multipart/form-data; boundary={boundary}'
 
 
-def record(wav: Path) -> None:
-    if not shutil.which("arecord"):
-        sys.exit("arecord not found. Run: sudo apt install alsa-utils")
-    proc = subprocess.Popen(["arecord", "-q", "-f", "S16_LE", "-r", "16000", "-c", "1", "-t", "wav", str(wav)])
+def transcribe(wav: Path, language: str | None) -> str:
+    url, model, key = pick_stt()
+    fields = {'model': model}
+    if language:
+        fields['language'] = language
+    body, content_type = encode_multipart(fields, wav.name, wav.read_bytes())
+    request = urllib.request.Request(
+        url,
+        data=body,
+        headers={'Authorization': f'Bearer {key}', 'Content-Type': content_type, 'User-Agent': 'freefall-voice/1.0'},
+    )
     try:
-        input("  recording... press Enter to stop ")
+        with urllib.request.urlopen(request, timeout=60) as response:
+            return str(json.load(response).get('text', '')).strip()
+    except urllib.error.HTTPError as error:
+        detail = error.read().decode('utf-8', 'replace')[:200]
+        print(f'speech-to-text failed: HTTP {error.code} {detail}', file=sys.stderr)
+    except (urllib.error.URLError, TimeoutError, ValueError) as error:
+        print(f'speech-to-text failed: {error}', file=sys.stderr)
+    return ''
+
+
+def transcribe_pcm(pcm: bytes, language: str | None) -> str:
+    with tempfile.TemporaryDirectory() as tmp:
+        wav = Path(tmp) / 'speech.wav'
+        with wave.open(str(wav), 'wb') as out:
+            out.setnchannels(1)
+            out.setsampwidth(2)
+            out.setframerate(RATE)
+            out.writeframes(pcm)
+        return transcribe(wav, language)
+
+
+# ---------------------------------------------------------------- push to talk
+
+def record_until_enter(wav: Path) -> None:
+    if not shutil.which('arecord'):
+        sys.exit('arecord not found. Run: sudo apt install alsa-utils')
+    proc = subprocess.Popen(['arecord', '-q', '-f', 'S16_LE', '-r', str(RATE), '-c', '1', '-t', 'wav', str(wav)])
+    try:
+        input('  recording... press Enter to stop ')
     finally:
         proc.send_signal(signal.SIGINT)  # arecord finishes the WAV header on SIGINT
         proc.wait()
 
 
-def transcribe(wav: Path, language: str | None) -> str:
-    url, model, key = pick_stt()
-    fields = {"model": model}
-    if language:
-        fields["language"] = language
-    body, content_type = encode_multipart(fields, wav.name, wav.read_bytes())
-    request = urllib.request.Request(
-        url,
-        data=body,
-        headers={"Authorization": f"Bearer {key}", "Content-Type": content_type, "User-Agent": "freefall-voice/1.0"},
-    )
-    try:
-        with urllib.request.urlopen(request, timeout=60) as response:
-            return str(json.load(response).get("text", "")).strip()
-    except urllib.error.HTTPError as error:
-        detail = error.read().decode("utf-8", "replace")[:200]
-        print(f"speech-to-text failed: HTTP {error.code} {detail}", file=sys.stderr)
-    except (urllib.error.URLError, TimeoutError, ValueError) as error:
-        print(f"speech-to-text failed: {error}", file=sys.stderr)
-    return ""
-
-
 def listen_once(language: str | None) -> str:
     with tempfile.TemporaryDirectory() as tmp:
-        wav = Path(tmp) / "speech.wav"
-        record(wav)
+        wav = Path(tmp) / 'speech.wav'
+        record_until_enter(wav)
         if not wav.exists() or wav.stat().st_size < MIN_WAV_BYTES:
-            print("  nothing recorded")
-            return ""
+            print('  nothing recorded')
+            return ''
         return transcribe(wav, language)
 
 
-def run_freefall(launcher: str, text: str, mode: str, private: str | None) -> int:
-    command = [launcher, "--mode", mode]
+# ---------------------------------------------------------------- hands-free listening
+
+def rms(frame: bytes) -> float:
+    samples = array('h')
+    samples.frombytes(frame)
+    return (sum(s * s for s in samples) / len(samples)) ** 0.5
+
+
+class Mic:
+    '''A 16 kHz mono microphone stream from arecord, read in 30 ms frames.'''
+
+    def __init__(self) -> None:
+        self.proc: subprocess.Popen | None = None
+
+    def start(self) -> None:
+        if self.proc:
+            return
+        if not shutil.which('arecord'):
+            sys.exit('arecord not found. Run: sudo apt install alsa-utils')
+        cmd = ['arecord', '-q', '-f', 'S16_LE', '-r', str(RATE), '-c', '1', '-t', 'raw']
+        self.proc = subprocess.Popen(cmd, stdout=subprocess.PIPE)
+
+    def stop(self) -> None:
+        if self.proc:
+            self.proc.terminate()
+            self.proc.wait()
+            if self.proc.stdout:
+                self.proc.stdout.close()
+            self.proc = None
+
+    def frame(self) -> bytes:
+        assert self.proc and self.proc.stdout
+        data = self.proc.stdout.read(FRAME_BYTES)
+        if len(data) < FRAME_BYTES:
+            sys.exit('the microphone stream ended (is another program using the microphone?)')
+        return data
+
+
+class Listener:
+    '''Finds spoken phrases in the microphone stream: where one starts and where it ends.'''
+
+    def __init__(self, mic: Mic) -> None:
+        self.mic = mic
+        self.noise: float | None = None  # running estimate of the room's background level
+        self.fixed = float(os.environ.get('FREEFALL_MIC_THRESHOLD', '0')) or None
+
+    def threshold(self) -> float:
+        if self.fixed:
+            return self.fixed
+        return max(MIN_THRESHOLD, 3 * (self.noise or 0.0))
+
+    def hear(self, start_timeout: float | None = None) -> bytes | None:
+        '''Block until one phrase has been said and return its audio.
+
+        None when start_timeout seconds pass and nobody started speaking.
+        '''
+        self.mic.start()
+        pre: collections.deque[bytes] = collections.deque(maxlen=PRE_ROLL_FRAMES)
+        phrase: list[bytes] = []
+        recording = False
+        loud = silent = speech = 0
+        waited = 0.0
+        while True:
+            frame = self.mic.frame()
+            level = rms(frame)
+            is_speech = level > self.threshold()
+            if not recording:
+                if not is_speech:
+                    self.noise = level if self.noise is None else 0.95 * self.noise + 0.05 * level
+                pre.append(frame)
+                loud = loud + 1 if is_speech else 0
+                waited += FRAME_SECONDS
+                if loud >= START_FRAMES:
+                    recording, phrase, speech, silent = True, list(pre), loud, 0
+                elif start_timeout is not None and waited >= start_timeout:
+                    return None
+                continue
+            phrase.append(frame)
+            if is_speech:
+                speech, silent = speech + 1, 0
+            else:
+                silent += 1
+            if silent >= END_FRAMES or len(phrase) * FRAME_SECONDS >= MAX_PHRASE_SECONDS:
+                if speech >= MIN_SPEECH_FRAMES:
+                    return b''.join(phrase)
+                recording, phrase, loud, silent, speech = False, [], 0, 0, 0
+                pre.clear()
+
+
+def split_wake(text: str, wake: str) -> str | None:
+    '''The words after the wake word; '' if only the wake word was said; None if it was not said.
+
+    "Hey, free fall open settings" matches the wake word "freefall".
+    '''
+    seen = ''
+    words = text.split()
+    for index, word in enumerate(words):
+        seen += re.sub(r'[^a-z0-9]', '', word.lower())
+        if wake in seen:
+            return ' '.join(words[index + 1 :]).strip(' ,.!?')
+    return None
+
+
+# ---------------------------------------------------------------- running Freefall and speaking
+
+def speak(text: str) -> None:
+    '''Say text aloud with espeak-ng (small, offline). Silent if it is not installed.'''
+    if not text or not shutil.which('espeak-ng'):
+        return
+    command = ['espeak-ng', '-s', '165']
+    voice = os.environ.get('FREEFALL_TTS_VOICE')
+    if voice:
+        command += ['-v', voice]
+    command.append('--stdin')
+    subprocess.run(command, input=text[:300].encode(), stderr=subprocess.DEVNULL, check=False)
+
+
+def run_freefall(launcher: str, text: str, mode: str, private: str | None, seconds: int) -> tuple[int, list[str]]:
+    '''Run one request. Output is shown as it arrives; returns the exit code and the "say:" replies.'''
+    command = [launcher, '--mode', mode, '--seconds', str(seconds)]
     if private:
-        command += ["--private", private]
-    command.append(f"--text={text}")
-    return subprocess.call(command)
+        command += ['--private', private]
+    command += ['--text', text]
+    proc = subprocess.Popen(command, stdout=subprocess.PIPE)
+    assert proc.stdout
+    fd = proc.stdout.fileno()
+    captured = b''
+    while True:
+        chunk = os.read(fd, 4096)  # raw reads, so a prompt without a newline still shows at once
+        if not chunk:
+            break
+        sys.stdout.buffer.write(chunk)
+        sys.stdout.buffer.flush()
+        captured += chunk
+    code = proc.wait()
+    said = [line[5:].strip() for line in captured.decode('utf-8', 'replace').splitlines() if line.startswith('say: ')]
+    return code, said
 
 
-def main() -> int:
-    parser = argparse.ArgumentParser(description="Push-to-talk for Freefall.")
-    parser.add_argument("--mode", choices=["guide", "dry-run", "background"], default="guide")
-    parser.add_argument("--private", metavar="APP", help="bind one app (required for background mode)")
-    parser.add_argument("--language", default=os.environ.get("FREEFALL_STT_LANGUAGE"), help="ISO 639-1 code, e.g. en, te, hi")
-    parser.add_argument("--once", action="store_true", help="handle one request, then exit")
-    args = parser.parse_args()
-    if args.mode == "background" and not args.private:
-        parser.error("background mode needs --private APP")
+def reply(said: list[str], code: int) -> str:
+    if said:
+        return ' '.join(said)
+    return 'Done.' if code == 0 else 'That did not work.'
 
-    load_env(ENV_FILE)
-    launcher = find_launcher()
-    print(f"Freefall voice ({args.mode} mode). Enter = talk, q = quit.")
 
+def hands_free(args: argparse.Namespace, launcher: str, say) -> int:
+    wake = re.sub(r'[^a-z0-9]', '', os.environ.get('FREEFALL_WAKE_WORD', 'freefall').lower())
+    if not wake:
+        sys.exit('FREEFALL_WAKE_WORD must contain letters or digits')
+    pick_stt()  # fail now if there is no key, not on the first phrase
+    if not CONSENT_FILE.exists():
+        sys.exit(
+            'Hands-free sends no consent question of its own. Run this once, read where your screen goes and accept:\n'
+            '  freefall-lite --mode guide --text "hello"\n'
+            'Then start hands-free again.'
+        )
+    print(f'Hands-free ({args.mode} mode). Say "{wake}, <request>" or just "{wake}". Ctrl+C stops.')
+    print('The microphone is on. Each phrase you speak is sent to cloud speech-to-text; a phrase without')
+    print('the wake word is dropped after transcription. Every request also sends your screen to the model.')
+
+    mic = Mic()
+    listener = Listener(mic)
+    try:
+        while True:
+            phrase = listener.hear()
+            assert phrase is not None
+            text = transcribe_pcm(phrase, None)
+            command = split_wake(text, wake) if text else None
+            if command is None:
+                continue
+            if not command:
+                mic.stop()  # do not hear our own voice
+                say('Yes?')
+                follow = listener.hear(start_timeout=6)
+                command = transcribe_pcm(follow, args.language) if follow else ''
+            if not command:
+                continue
+            mic.stop()
+            print(f'  heard: "{command}"')
+            code, said = run_freefall(launcher, command, args.mode, args.private, args.seconds)
+            say(reply(said, code))
+    except KeyboardInterrupt:
+        print()
+        return 0
+    finally:
+        mic.stop()
+
+
+def push_to_talk(args: argparse.Namespace, launcher: str, say) -> int:
+    print(f'Freefall voice ({args.mode} mode). Enter = talk, q = quit.')
     while True:
         try:
-            if input("> ").strip().lower() in {"q", "quit", "exit"}:
+            if input('> ').strip().lower() in {'q', 'quit', 'exit'}:
                 return 0
             text = listen_once(args.language)
             if not text:
@@ -168,12 +373,34 @@ def main() -> int:
         except (EOFError, KeyboardInterrupt):
             print()
             return 0
-        if answer.lower() == "n":
+        if answer.lower() == 'n':
             continue
-        run_freefall(launcher, answer or text, args.mode, args.private)
+        code, said = run_freefall(launcher, answer or text, args.mode, args.private, args.seconds)
+        say(reply(said, code))
         if args.once:
             return 0
 
 
-if __name__ == "__main__":
+def main() -> int:
+    parser = argparse.ArgumentParser(description='Voice for Freefall: push-to-talk or hands-free.')
+    parser.add_argument('--hands-free', action='store_true', help='always listening; start requests with the wake word')
+    parser.add_argument('--mode', choices=['guide', 'dry-run', 'background'], default='guide')
+    parser.add_argument('--private', metavar='APP', help='bind one app (required for background mode)')
+    parser.add_argument('--language', default=os.environ.get('FREEFALL_STT_LANGUAGE'), help='ISO 639-1 code, e.g. en, te, hi')
+    parser.add_argument('--seconds', type=int, default=int(os.environ.get('FREEFALL_TASK_SECONDS', '60')), help='give a request up to this long')
+    parser.add_argument('--quiet', action='store_true', help='do not speak replies')
+    parser.add_argument('--once', action='store_true', help='push-to-talk: handle one request, then exit')
+    args = parser.parse_args()
+    if args.mode == 'background' and not args.private:
+        parser.error('background mode needs --private APP')
+
+    load_env(ENV_FILE)
+    launcher = find_launcher()
+    say = (lambda text: None) if args.quiet else speak
+    if args.hands_free:
+        return hands_free(args, launcher, say)
+    return push_to_talk(args, launcher, say)
+
+
+if __name__ == '__main__':
     sys.exit(main())
